@@ -59,6 +59,20 @@ test('encodes reserved characters in labels and preserves Unicode across splits'
   assert.equal(parts.map(p => p.slice(p.indexOf('\n') + 1)).join(''), text)
 })
 
+test('lists attachments after the body and skips malformed or expired ones', () => {
+  const files = [
+    { id: 'AbCdEf123456_-xy', name: 'plan [v2]|final.md', size: 1234 },
+    { id: 'short', name: 'bad-id.md', size: 1 },
+    { id: 'ZZZZZZZZZZZZZZZZ', name: 'gone.md', size: 5, expired: true },
+    { id: 'YYYYYYYYYYYYYYYY', name: 'no-size.md' }
+  ]
+  assert.deepEqual(render({ messages: [{ ...msg, files }] }), [
+    first + '\n\n[agent-bus files]\nplan %5Bv2%5D%7Cfinal.md | 1234 bytes | file_id=AbCdEf123456_-xy'
+  ])
+  assert.deepEqual(render({ messages: [{ ...msg, files: [] }] }), [first])
+  assert.deepEqual(render({ messages: [{ ...msg, files: 'nope' }] }), [first])
+})
+
 test('installer preserves unrelated hooks, quotes paths and can run twice', t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent bus $test-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))

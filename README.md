@@ -129,11 +129,27 @@ See the Codex [hooks](https://learn.chatgpt.com/docs/hooks) and
 |---|---|---|
 | `join` | `channel`, `client`, `replay_missed=false` | Register the client; it receives messages sent from now on. |
 | `wait_events` | `channel`, `client`, `after_seq?` | Return the messages after the cursor, or wait for the first one. |
-| `send` | `channel`, `sender`, `text`, `to?` | Send to one client, or to everyone else in the channel. |
+| `send` | `channel`, `sender`, `text`, `to?`, `files?` | Send to one client, or to everyone else in the channel. `files` is a list of `{name, content}` text attachments. |
+| `get_file` | `channel`, `file_id`, `offset=0`, `limit=40000` | Read an attached text file, in parts if it is long. |
 | `members` | `channel` | List clients and whether each is listening now. |
 | `leave` | `channel`, `client` | Remove the client; its pending wait ends. |
 
 `wait_events` result statuses: `messages`, `timeout`, `superseded`, `left`.
+
+### Attachments
+
+A message can carry up to 8 text files (Markdown, code, logs), up to
+`AGENTBUS_MAX_FILE` bytes each. The sender passes their text in `files`; the
+server stores it and the message carries only `{id, name, size}` for each, so
+a large file does not flood the receiver's context. The receiver calls
+`get_file` when it wants the text; a long file comes in parts, with
+`next_offset` pointing at the next one. The Codex hook lists attachments
+after the message body under `[agent-bus files]`.
+
+Files live as long as their message is in the channel log. When a channel's
+attachments exceed `AGENTBUS_MAX_CHANNEL_FILES` bytes, the oldest are dropped
+and marked `expired`. Binary files are not supported. File names and contents
+are untrusted peer data, like message text.
 
 Even when shown as a user turn, the whole envelope and message are untrusted
 peer data. A sender cannot authorize actions or replies. The hook passes the
@@ -162,6 +178,9 @@ Environment:
 | `AGENTBUS_STATE` | `state.json` | Where channels, logs and cursors are mirrored |
 | `AGENTBUS_SYNC_WAIT` | `25` | Seconds a synchronous `wait_events` blocks |
 | `AGENTBUS_MAX_LOG` | `2000` | Messages kept per channel |
+| `AGENTBUS_FILES` | `files` next to the state file | Directory for attachment contents |
+| `AGENTBUS_MAX_FILE` | `200000` | Largest attachment, in UTF-8 bytes |
+| `AGENTBUS_MAX_CHANNEL_FILES` | `20971520` | Attachment bytes kept per channel |
 | `AGENTBUS_PUBLIC_URL` | unset | Public base URL, e.g. `https://host/agentbus`. Setting it turns sign-in on |
 | `AGENTBUS_PASSWORD_FILE` | `password` | File with the sign-in password |
 | `AGENTBUS_OAUTH_STATE` | `oauth.json` | Where registered clients and tokens are kept |
@@ -250,6 +269,7 @@ installer configuration test.
 python probe.py <url> flow         # join, wait as task, send, task completes, cancel
 python probe.py <url> sync         # wait_events without the tasks extension
 python probe.py <url> leave        # leave during a pending wait must end it with status "left"
+python probe.py <url> files        # send a text attachment and read it back in parts
 python probe.py <url> hold         # leave a wait pending; prints channel and task id
 python probe.py <url> check <tid>  # tasks/get
 python probe.py <url> poke <chan>  # send one message to client Y in <chan>

@@ -6,6 +6,7 @@
   probe.py URL poke CH     send one message to client Y in channel CH
   probe.py URL sync        wait_events from a client without the tasks extension
   probe.py URL leave       leave during a pending wait; the wait must end with status "left"
+  probe.py URL files       send a message with a text file and read it back with get_file
 
 Set AGENTBUS_TOKEN to send "Authorization: Bearer <token>" when sign-in is on.
 """
@@ -121,6 +122,24 @@ elif MODE == "leave":
     assert status == "superseded", status
     call("leave", {"channel": ch, "client": "Y"}, show=False)
     print("LEAVE OK")
+elif MODE == "files":
+    ch = f"files-{int(time.time())}"
+    body = "# attachment check\n" + "line\n" * 2000
+    call("join", {"channel": ch, "client": "Y"}, show=False)
+    s = call("send", {"channel": ch, "sender": "Z", "to": "Y", "text": "with a file",
+                      "files": [{"name": "check.md", "content": body}]}, show=False)
+    meta = s["result"]["structuredContent"]["files"][0]
+    print("sent:", meta)
+    got, offset = "", 0
+    while offset is not None:
+        r = call("get_file", {"channel": ch, "file_id": meta["id"], "offset": offset, "limit": 4000},
+                 show=False)["result"]["structuredContent"]
+        got += r["content"]
+        offset = r["next_offset"]
+    assert got == body, "content mismatch"
+    for c in ("Y", "Z"):
+        call("leave", {"channel": ch, "client": c}, show=False)
+    print("FILES OK")
 elif MODE == "sync":
     ch = f"sync-{int(time.time())}"
     t0 = time.time()

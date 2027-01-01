@@ -85,6 +85,58 @@ class ServerTests(unittest.TestCase):
         members = {m["client"]: m for m in self.call("members")["members"]}
         self.assertFalse(members["receiver"]["listening"])
 
+    def raw(self, name, **args):
+        """Like call, but return the whole tool result so errors can be checked."""
+        request = urllib.request.Request(
+            self.url,
+            json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": {"channel": self._testMethodName, **args}},
+            }).encode(),
+            {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+             "MCP-Protocol-Version": "2025-06-18"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.load(response)["result"]
+
+    def test_files(self):
+        body = "# План\n" + "строка с юникодом 🌐\n" * 400
+        self.call("join", client="receiver")
+        sent = self.call("send", sender="author", to="receiver", text="see attached",
+                         files=[{"name": "../../notes/plan.md", "content": body},
+                                {"name": "tiny.txt", "content": "x"}])
+        plan, tiny = sent["files"]
+        self.assertEqual((plan["name"], plan["size"]), ("plan.md", len(body.encode())))
+        delivery = self.call("wait_events", client="receiver")
+        self.assertEqual(delivery["messages"][0]["files"], sent["files"])
+        self.assertIn("get_file", delivery["next"])
+        # Whole file in one call, then the same file in parts.
+        whole = self.call("get_file", file_id=plan["id"], limit=100000)
+        self.assertEqual((whole["content"], whole["next_offset"], whole["from"]), (body, None, "author"))
+        parts, offset = [], 0
+        while offset is not None:
+            part = self.call("get_file", file_id=plan["id"], offset=offset, limit=1000)
+            parts.append(part["content"])
+            offset = part["next_offset"]
+        self.assertEqual("".join(parts), body)
+        self.assertGreater(len(parts), 2)
+        self.assertEqual(self.call("get_file", file_id=tiny["id"])["content"], "x")
+        # A message without files keeps its old shape.
+        self.assertNotIn("files", self.call("send", sender="author", to="receiver", text="plain"))
+        # Errors: unknown id, another channel, oversized and empty files.
+        self.assertTrue(self.raw("get_file", file_id="nope")["isError"])
+        other = self.raw("get_file", file_id=plan["id"], channel="another-channel")
+        self.assertTrue(other["isError"])
+        big = self.raw("send", sender="author", text="big", files=[{"name": "big.md", "content": "a" * 200001}])
+        self.assertTrue(big["isError"])
+        self.assertIn("limit", big["content"][0]["text"])
+        self.assertTrue(self.raw("send", sender="author", text="e", files=[{"name": "e.md", "content": ""}])["isError"])
+        # The rejected sends left no message behind.
+        log = json.loads(self.state.read_text())[self._testMethodName]["log"]
+        self.assertEqual([m["text"] for m in log], ["see attached", "plain"])
+        stored = sorted(p.name for p in (self.state.parent / "files").iterdir())
+        self.assertEqual(stored, sorted([plan["id"], tiny["id"]]))
+
     def test_concurrent_writes(self):
         count = 40
         with ThreadPoolExecutor(max_workers=12) as pool:

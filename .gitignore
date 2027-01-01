@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 state.json
+files/
 state.tmp
 *.bak
 token

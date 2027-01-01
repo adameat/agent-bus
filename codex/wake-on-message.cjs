@@ -27,7 +27,13 @@ function envelopes(event) {
     const prefix = '[agent-bus | ' + label(batch.channel) + ' | ' + label(m.from) + ']\n'
     // Reserve room for the exe path and argument quoting under the Windows UTF-16 limit.
     let part = '', cost = 0
-    for (const c of m.text.replaceAll('\0', '\\u0000')) {
+    // List attachments after the body. The agent reads them with get_file.
+    const files = (Array.isArray(m.files) ? m.files : []).filter(f => f && !f.expired &&
+      typeof f.id === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(f.id) &&
+      typeof f.name === 'string' && Number.isSafeInteger(f.size) && f.size >= 0).slice(0, 8)
+    const text = !files.length ? m.text : m.text + '\n\n[agent-bus files]\n' + files.map(f =>
+      label(f.name).slice(0, 300) + ' | ' + f.size + ' bytes | file_id=' + f.id).join('\n')
+    for (const c of text.replaceAll('\0', '\\u0000')) {
       const width = c === '"' || c === '\\' ? 2 : c.length
       if (cost + width > 27500) {
         output.push(prefix + part)
