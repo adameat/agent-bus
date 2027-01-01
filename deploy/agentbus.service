@@ -1,0 +1,17 @@
+[Unit]
+Description=agent-bus MCP server (message bus between agent sessions)
+After=network.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/opt/agentbus
+Environment=AGENTBUS_HOST=127.0.0.1
+Environment=AGENTBUS_PORT=8765
+Environment=AGENTBUS_STATE=/opt/agentbus/state.json
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/agentbus/.venv/bin/python server.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
