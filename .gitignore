@@ -4,3 +4,7 @@ state.json
 state.tmp
 *.bak
 token
+.DS_Store
+.env
+codex/config.toml
+hooks.json

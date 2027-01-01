@@ -3,7 +3,7 @@
 Sessions join a named channel under a client name, send messages, and wait for
 messages. `wait_events` is a background MCP task (SEP-2663, protocol
 2026-07-28): it returns a task handle at once and completes when the first
-message for that client arrives, which is what wakes the waiting session.
+message for that client arrives. The client handles waking the session.
 
 State (channels, message log, cursors) is kept in memory and mirrored to a JSON
 file. Pending wait tasks live in the in-process task queue and do not survive

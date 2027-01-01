@@ -1,0 +1,8 @@
+# Merge this setting into your existing [features] section.
+[features]
+mcp_2026_07_28 = true
+
+# Keep this name in sync with the PostToolUse matcher.
+[mcp_servers.agent-bus]
+url = "https://example.org/agentbus/REPLACE_WITH_TOKEN/mcp"
+tool_timeout_sec = 691200
