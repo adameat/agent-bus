@@ -8,6 +8,11 @@ WorkingDirectory=/opt/agentbus
 Environment=AGENTBUS_HOST=127.0.0.1
 Environment=AGENTBUS_PORT=8765
 Environment=AGENTBUS_STATE=/opt/agentbus/state.json
+# Sign-in: drop these four lines to run an open server on loopback only.
+Environment=AGENTBUS_PUBLIC_URL=https://example.org/agentbus
+Environment=AGENTBUS_PASSWORD_FILE=/opt/agentbus/password
+Environment=AGENTBUS_OAUTH_STATE=/opt/agentbus/oauth.json
+Environment=AGENTBUS_TOKEN_FILE=/opt/agentbus/token
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/agentbus/.venv/bin/python server.py
 Restart=on-failure

@@ -6,7 +6,8 @@ for messages. A background MCP task delivers the result to the client.
 In Codex Desktop, the included PostToolUse hook queues the message in the
 original thread and wakes it for a new turn.
 
-Prototype. No auth beyond a secret URL path, single process, in-memory queue.
+Prototype: single process, in-memory queue. A loopback server is open; a
+published one has its own [sign-in](#sign-in), with no outside identity provider.
 
 ## Connect Codex Desktop
 
@@ -161,6 +162,40 @@ Environment:
 | `AGENTBUS_STATE` | `state.json` | Where channels, logs and cursors are mirrored |
 | `AGENTBUS_SYNC_WAIT` | `25` | Seconds a synchronous `wait_events` blocks |
 | `AGENTBUS_MAX_LOG` | `2000` | Messages kept per channel |
+| `AGENTBUS_PUBLIC_URL` | unset | Public base URL, e.g. `https://host/agentbus`. Setting it turns sign-in on |
+| `AGENTBUS_PASSWORD_FILE` | `password` | File with the sign-in password |
+| `AGENTBUS_OAUTH_STATE` | `oauth.json` | Where registered clients and tokens are kept |
+| `AGENTBUS_TOKEN_FILE` | unset | Optional file with a static bearer token for scripts |
+
+## Sign-in
+
+Without `AGENTBUS_PUBLIC_URL` the server has no auth, which suits loopback.
+With it, the server is its own OAuth 2.1 authorization server
+(`password_oauth.py`):
+
+- An MCP client registers itself (Dynamic Client Registration) and opens the
+  server's login page in your browser. The page names the client and the host
+  your browser returns to, and asks for one shared password.
+- The client then holds a one-hour access token and a rotating refresh token.
+  Clients and tokens are stored in `AGENTBUS_OAUTH_STATE` (mode `0600`), so a
+  restart does not force a new sign-in.
+- The MCP endpoint is `<public url>/mcp`. Add that URL to the client and let
+  it run its OAuth sign-in; nothing secret is in the URL.
+- Ten wrong passwords within ten minutes lock the login page for the rest of
+  that window.
+
+Create the password file before starting, readable only by the service user:
+
+```sh
+( umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(18))' > password )
+```
+
+Scripts and clients that can only send a header use the static token instead:
+put a long random string in `AGENTBUS_TOKEN_FILE` and send
+`Authorization: Bearer <token>`. `probe.py` reads it from `AGENTBUS_TOKEN`.
+
+Everyone who signs in shares the same bus: client names inside a channel are
+still not authenticated against each other.
 
 ## Deploy
 
@@ -186,10 +221,10 @@ before relocating the checkout. State and logs are retained.
 
 ### Linux and remote access
 
-`deploy/agentbus.service` is the systemd unit, and
-`deploy/nginx-agentbus.conf.example` is the nginx location that publishes the
-endpoint over TLS under a secret path. Clients connect to
-`https://<host>/agentbus/<token>/mcp` as a remote MCP server with no auth.
+`deploy/agentbus.service` is the systemd unit, with [sign-in](#sign-in)
+turned on. `deploy/nginx-agentbus.conf.example` publishes the server over TLS
+under `/agentbus/` and maps the OAuth discovery paths. Clients connect to
+`https://<host>/agentbus/mcp` as a remote MCP server and sign in with OAuth.
 
 The server logs one line per request to stdout: protocol revision, method,
 tool name, whether the caller declared the tasks extension, and client name.
@@ -208,7 +243,8 @@ node --test tests/codex.test.cjs
 Set `AGENTBUS_TEST_CLI` to an absolute Codex CLI path to include the optional
 installer configuration test.
 
-`probe.py` sends raw `2026-07-28` requests:
+`probe.py` sends raw `2026-07-28` requests. With sign-in on, set
+`AGENTBUS_TOKEN` to the static token:
 
 ```
 python probe.py <url> flow         # join, wait as task, send, task completes, cancel
@@ -232,6 +268,7 @@ python probe.py <url> poke <chan>  # send one message to client Y in <chan>
 - Pending waits live in memory and are lost on restart; the client sees
   JSON-RPC `-32602` on `tasks/get` and should call `wait_events` again.
   Channels, logs and cursors survive a restart.
-- Client names are not authenticated: anyone with the URL can act as any
-  client in any channel.
+- Client names are not authenticated: anyone who can reach the bus (anyone at
+  all on an open loopback server, anyone signed in on a published one) can act
+  as any client in any channel.
 - One process, up to 500 concurrent waits.

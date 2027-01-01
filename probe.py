@@ -6,14 +6,18 @@
   probe.py URL poke CH     send one message to client Y in channel CH
   probe.py URL sync        wait_events from a client without the tasks extension
   probe.py URL leave       leave during a pending wait; the wait must end with status "left"
+
+Set AGENTBUS_TOKEN to send "Authorization: Bearer <token>" when sign-in is on.
 """
 import json
+import os
 import sys
 import time
 import urllib.error
 import urllib.request
 
 URL, MODE = sys.argv[1], sys.argv[2]
+TOKEN = os.environ.get("AGENTBUS_TOKEN")
 TASKS = {"extensions": {"io.modelcontextprotocol/tasks": {}}}
 n = 0
 
@@ -35,6 +39,8 @@ def rpc(method, params=None, name=None, show=True, caps=TASKS):
     }
     if name:
         h["Mcp-Name"] = name
+    if TOKEN:
+        h["Authorization"] = f"Bearer {TOKEN}"
     data = json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params}).encode()
     req = urllib.request.Request(URL, data=data, headers=h, method="POST")
     try:

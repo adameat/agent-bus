@@ -210,7 +210,24 @@ class Bus:
 
 bus = Bus()
 
-mcp = FastMCP("agent-bus", instructions=INSTRUCTIONS)
+# OAuth is off unless AGENTBUS_PUBLIC_URL is set: a loopback server stays open,
+# a published one asks every client to sign in (see password_oauth.py).
+PUBLIC_URL = os.environ.get("AGENTBUS_PUBLIC_URL", "").rstrip("/")
+auth = None
+if PUBLIC_URL:
+    from password_oauth import PasswordOAuthProvider, make_login_endpoint
+
+    _token_file = os.environ.get("AGENTBUS_TOKEN_FILE")
+    auth = PasswordOAuthProvider(
+        base_url=PUBLIC_URL,
+        password_file=Path(os.environ.get("AGENTBUS_PASSWORD_FILE", "password")),
+        store_file=Path(os.environ.get("AGENTBUS_OAUTH_STATE", "oauth.json")),
+        static_token_file=Path(_token_file) if _token_file else None,
+    )
+
+mcp = FastMCP("agent-bus", instructions=INSTRUCTIONS, auth=auth)
+if auth is not None:
+    mcp.custom_route("/login", methods=["GET", "POST"])(make_login_endpoint(auth))
 mcp.add_extension(TasksExtension(execution_ttl=TASK_TTL, concurrency=500))
 
 Channel = Annotated[str, Field(description="Channel name, e.g. 'build-room'.", min_length=1, max_length=100)]

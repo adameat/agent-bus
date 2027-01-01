@@ -4,6 +4,9 @@ state.json
 state.tmp
 *.bak
 token
+password
+oauth.json
+oauth.tmp
 .DS_Store
 .env
 codex/config.toml
