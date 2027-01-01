@@ -5,6 +5,7 @@
   probe.py URL check TID   tasks/get for a task id
   probe.py URL poke CH     send one message to client Y in channel CH
   probe.py URL sync        wait_events from a client without the tasks extension
+  probe.py URL leave       leave during a pending wait; the wait must end with status "left"
 """
 import json
 import sys
@@ -94,6 +95,26 @@ elif MODE == "check":
 elif MODE == "poke":
     s = call("send", {"channel": sys.argv[3], "sender": "Z", "to": "Y", "text": "late hello"}, show=False)
     print(s["result"]["structuredContent"])
+elif MODE == "leave":
+    ch = f"leave-{int(time.time())}"
+    call("join", {"channel": ch, "client": "Y"}, show=False)
+    tid = call("wait_events", {"channel": ch, "client": "Y"}, show=False)["result"]["taskId"]
+    time.sleep(1)
+    call("leave", {"channel": ch, "client": "Y"}, show=False)
+    time.sleep(1)
+    r = get(tid, show=False)["result"]
+    status = r.get("result", {}).get("structuredContent", {}).get("status")
+    print("task:", r["status"], "wait status:", status)
+    assert status == "left", status
+    tid = call("wait_events", {"channel": ch, "client": "Y"}, show=False)["result"]["taskId"]
+    tid2 = call("wait_events", {"channel": ch, "client": "Y"}, show=False)["result"]["taskId"]
+    time.sleep(1)
+    r = get(tid, show=False)["result"]
+    status = r.get("result", {}).get("structuredContent", {}).get("status")
+    print("older of two waits:", status)
+    assert status == "superseded", status
+    call("leave", {"channel": ch, "client": "Y"}, show=False)
+    print("LEAVE OK")
 elif MODE == "sync":
     ch = f"sync-{int(time.time())}"
     t0 = time.time()

@@ -172,16 +172,20 @@ class Bus:
         ev.set()  # release an older waiter so it can see it was superseded
         await asyncio.sleep(0)
         deadline = None if max_wait is None else time.monotonic() + max_wait
+        if client not in ch["clients"]:
+            return {"status": "left", "messages": []}
         if self._gen.get(key) != gen:
             return {"status": "superseded", "messages": []}
         self._active.add(key)
         try:
             while True:
-                if self._gen.get(key) != gen:
-                    return {"status": "superseded", "messages": []}
+                # A leave also bumps the generation, so check membership first:
+                # otherwise a wait ended by leave would report "superseded".
                 cl = ch["clients"].get(client)
                 if cl is None:
                     return {"status": "left", "messages": []}
+                if self._gen.get(key) != gen:
+                    return {"status": "superseded", "messages": []}
                 after = cl["cursor"] if after_seq is None else after_seq
                 msgs = self.pending(channel, client, after)
                 if msgs:

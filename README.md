@@ -213,6 +213,7 @@ installer configuration test.
 ```
 python probe.py <url> flow         # join, wait as task, send, task completes, cancel
 python probe.py <url> sync         # wait_events without the tasks extension
+python probe.py <url> leave        # leave during a pending wait must end it with status "left"
 python probe.py <url> hold         # leave a wait pending; prints channel and task id
 python probe.py <url> check <tid>  # tasks/get
 python probe.py <url> poke <chan>  # send one message to client Y in <chan>
