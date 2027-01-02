@@ -54,6 +54,9 @@ class OAuthTests(unittest.TestCase):
         cls.dir = Path(tmp.name)
         (cls.dir / "password").write_text(PASSWORD + "\n")
         (cls.dir / "token").write_text(STATIC + "\n")
+        # Something of the user's own in the attachment directory: it must stay.
+        (cls.dir / "files").mkdir()
+        (cls.dir / "files" / "notes.txt").write_text("not an attachment")
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             cls.port = sock.getsockname()[1]
@@ -72,6 +75,7 @@ class OAuthTests(unittest.TestCase):
             AGENTBUS_TOKEN_FILE=str(cls.dir / "token"),
             AGENTBUS_OAUTH_STATE=str(cls.dir / "oauth.json"),
             AGENTBUS_STATE=str(cls.dir / "state.json"),
+            AGENTBUS_REDIRECTS=REDIRECT,
         )
         cls.proc = subprocess.Popen(
             [sys.executable, str(ROOT / "server.py")], env=env, cwd=cls.dir,
@@ -197,6 +201,82 @@ class OAuthTests(unittest.TestCase):
         status, error = self.refresh(client_id, tokens["refresh_token"])
         self.assertIn(status, (400, 401))
         self.assertEqual(error["error"], "invalid_grant")
+
+    def test_redirects_are_limited(self):
+        def register(uri):
+            return http("POST", f"{self.base}/register", data={
+                "client_name": "x", "redirect_uris": [uri], "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+            })
+
+        status, _, body = register("https://elsewhere.example/callback")
+        self.assertEqual(status, 400, body)
+        self.assertEqual(json.loads(body)["error"], "invalid_redirect_uri")
+        for uri in ("http://127.0.0.1:43123/callback", "http://localhost:8080/cb",
+                    "https://claude.ai/api/mcp/auth_callback"):
+            self.assertEqual(register(uri)[0], 201, uri)
+
+    def test_lockout_is_per_address(self):
+        client_id = self.register()
+        txn, _, _ = self.begin(client_id)
+        elsewhere = {"X-Forwarded-For": "203.0.113.9"}
+        for _ in range(10):
+            status, _, _ = http("POST", f"{self.base}/login", form={"txn": txn, "password": "no"},
+                                headers=elsewhere)
+            self.assertEqual(status, 401)
+        status, _, _ = http("POST", f"{self.base}/login", form={"txn": txn, "password": PASSWORD},
+                            headers=elsewhere)
+        self.assertEqual(status, 429)
+        # Another address is not affected.
+        status, _, _ = http("POST", f"{self.base}/login", form={"txn": txn, "password": PASSWORD})
+        self.assertEqual(status, 302)
+
+    def test_wait_survives_a_token_refresh(self):
+        client_id, tokens = self.sign_in()
+        meta = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "0"},
+            "io.modelcontextprotocol/clientCapabilities": {"extensions": {"io.modelcontextprotocol/tasks": {}}},
+        }
+
+        def rpc(token, method, params, name):
+            status, _, body = http(
+                "POST", f"{self.base}/mcp",
+                data={"jsonrpc": "2.0", "id": 1, "method": method, "params": {**params, "_meta": meta}},
+                headers={"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28",
+                         "Mcp-Method": method, "Mcp-Name": name, "Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(status, 200, body)
+            return json.loads(body)
+
+        def call(token, tool, **args):
+            params = {"name": tool, "arguments": {"channel": "refresh", **args}}
+            return rpc(token, "tools/call", params, tool)["result"]
+
+        call(tokens["access_token"], "join", client="listener")
+        task = call(tokens["access_token"], "wait_events", client="listener")
+        self.assertEqual(task["resultType"], "task")
+        status, fresh = self.refresh(client_id, tokens["refresh_token"])
+        self.assertEqual(status, 200, fresh)
+
+        def poll(token):
+            return rpc(token, "tasks/get", {"taskId": task["taskId"]}, task["taskId"])
+
+        # The client's next token still reaches the wait started with the old one.
+        self.assertEqual(poll(fresh["access_token"])["result"]["status"], "working")
+        call(fresh["access_token"], "send", sender="peer", to="listener", text="still there?")
+        for _ in range(50):
+            done = poll(fresh["access_token"])["result"]
+            if done["status"] == "completed":
+                break
+            time.sleep(0.1)
+        self.assertEqual(done["result"]["structuredContent"]["messages"][0]["text"], "still there?")
+        # A different client cannot see it.
+        _, other = self.sign_in()
+        self.assertIn("error", poll(other["access_token"]))
+
+    def test_unrelated_files_survive_startup(self):
+        self.assertEqual((self.dir / "files" / "notes.txt").read_text(), "not an attachment")
 
     def test_tasks_with_a_token(self):
         run = subprocess.run(

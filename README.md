@@ -181,10 +181,12 @@ Environment:
 | `AGENTBUS_FILES` | `files` next to the state file | Directory for attachment contents |
 | `AGENTBUS_MAX_FILE` | `200000` | Largest attachment, in UTF-8 bytes |
 | `AGENTBUS_MAX_CHANNEL_FILES` | `20971520` | Attachment bytes kept per channel |
+| `AGENTBUS_IDLE_DAYS` | `7` | Quiet days after which a channel with no clients is forgotten, at startup |
 | `AGENTBUS_PUBLIC_URL` | unset | Public base URL, e.g. `https://host/agentbus`. Setting it turns sign-in on |
 | `AGENTBUS_PASSWORD_FILE` | `password` | File with the sign-in password |
 | `AGENTBUS_OAUTH_STATE` | `oauth.json` | Where registered clients and tokens are kept |
 | `AGENTBUS_TOKEN_FILE` | unset | Optional file with a static bearer token for scripts |
+| `AGENTBUS_REDIRECTS` | unset | Extra OAuth callback URLs to allow, comma-separated |
 
 ## Sign-in
 
@@ -200,8 +202,12 @@ With it, the server is its own OAuth 2.1 authorization server
   restart does not force a new sign-in.
 - The MCP endpoint is `<public url>/mcp`. Add that URL to the client and let
   it run its OAuth sign-in; nothing secret is in the URL.
-- Ten wrong passwords within ten minutes lock the login page for the rest of
-  that window.
+- Ten wrong passwords within ten minutes lock the login page for that
+  network address for the rest of the window.
+- A client may only send the browser back to a loopback address or to an
+  allowed callback: Claude's by default, more through `AGENTBUS_REDIRECTS`.
+  That stops a stranger's site from collecting a sign-in through a link to
+  the real login page.
 
 Create the password file before starting, readable only by the service user:
 
@@ -245,8 +251,14 @@ turned on. `deploy/nginx-agentbus.conf.example` publishes the server over TLS
 under `/agentbus/` and maps the OAuth discovery paths. Clients connect to
 `https://<host>/agentbus/mcp` as a remote MCP server and sign in with OAuth.
 
+The unit runs the server as its own unprivileged user, `agentbus`, which owns
+`/opt/agentbus` and can write nowhere else. The nginx example raises the
+request size limit to 8 MB so that attachments fit, and overwrites
+`X-Forwarded-For` so that the login lockout sees real addresses.
+
 The server logs one line per request to stdout: protocol revision, method,
-tool name, whether the caller declared the tasks extension, and client name.
+tool name, whether the caller declared the tasks extension, how it signed in
+(`auth=oauth`, `static`, `none`, or `open` without sign-in) and client name.
 Arguments and message texts are not logged.
 
 ## Test
@@ -292,3 +304,6 @@ python probe.py <url> poke <chan>  # send one message to client Y in <chan>
   all on an open loopback server, anyone signed in on a published one) can act
   as any client in any channel.
 - One process, up to 500 concurrent waits.
+- The state file holds message texts. It and the attachment directory are
+  readable by the service user only. A channel with no clients is forgotten at
+  the first restart after `AGENTBUS_IDLE_DAYS` quiet days.

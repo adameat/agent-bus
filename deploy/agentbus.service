@@ -3,7 +3,12 @@ Description=agent-bus MCP server (message bus between agent sessions)
 After=network.target
 
 [Service]
-User=ubuntu
+# A dedicated user that owns /opt/agentbus and nothing else:
+#   useradd --system --home /opt/agentbus --shell /usr/sbin/nologin agentbus
+#   chown -R agentbus:agentbus /opt/agentbus && chmod 750 /opt/agentbus
+User=agentbus
+Group=agentbus
+UMask=0077
 WorkingDirectory=/opt/agentbus
 Environment=AGENTBUS_HOST=127.0.0.1
 Environment=AGENTBUS_PORT=8765
@@ -17,6 +22,17 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/agentbus/.venv/bin/python server.py
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=15
+# The server needs its own directory and the network, nothing more.
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/agentbus
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 [Install]
 WantedBy=multi-user.target

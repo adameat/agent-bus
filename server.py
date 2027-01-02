@@ -39,6 +39,9 @@ MAX_FILE_BYTES = int(os.environ.get("AGENTBUS_MAX_FILE", "200000"))  # per attac
 MAX_CHANNEL_FILE_BYTES = int(os.environ.get("AGENTBUS_MAX_CHANNEL_FILES", str(20 * 1024 * 1024)))
 MAX_FILES_PER_MESSAGE = 8
 FILE_CHUNK = 40000  # characters one get_file call returns unless asked otherwise
+FILE_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")  # the shape of the ids this server issues
+IDLE_DAYS = float(os.environ.get("AGENTBUS_IDLE_DAYS", "7"))  # see Bus._load
+MAX_BODY = 8 * 1024 * 1024  # request bytes: room for 8 attachments after JSON escaping
 
 INSTRUCTIONS = """\
 agent-bus connects peer sessions. When asked to connect, join(channel, client)
@@ -94,22 +97,22 @@ class Bus:
                 self.channels = json.loads(STATE_FILE.read_text())
             except (OSError, ValueError):
                 self.channels = {}
-                return  # state unreadable: leave stored files alone
-        # Remove attachment files that no message refers to any more.
-        if FILES_DIR.is_dir():
-            known = {
-                f["id"]
-                for ch in self.channels.values()
-                for m in ch["log"]
-                for f in m.get("files", ())
-            }
-            for path in FILES_DIR.iterdir():
-                if path.is_file() and path.name not in known:
-                    path.unlink(missing_ok=True)
+                return
+        # Forget channels nobody is in once they have been quiet for IDLE_DAYS.
+        # Only files this state refers to are removed: the directory may hold
+        # other things, and nothing else in it is ever touched.
+        cutoff = (datetime.now(UTC) - timedelta(days=IDLE_DAYS)).isoformat(timespec="seconds")
+        for name, ch in list(self.channels.items()):
+            if not ch["clients"] and (not ch["log"] or ch["log"][-1]["at"] < cutoff):
+                self._drop_files(ch["log"])
+                del self.channels[name]
 
     def _save(self) -> None:
+        # Message texts live here, so keep the file private to the service user.
         tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.channels, ensure_ascii=False))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(self.channels, ensure_ascii=False))
         tmp.replace(STATE_FILE)
 
     # -- helpers -----------------------------------------------------------
@@ -182,7 +185,8 @@ class Bus:
     def _drop_files(self, messages: list[dict[str, Any]]) -> None:
         for m in messages:
             for f in m.get("files", ()):
-                (FILES_DIR / f["id"]).unlink(missing_ok=True)
+                if FILE_ID.fullmatch(f["id"]):  # never follow an id this server did not issue
+                    (FILES_DIR / f["id"]).unlink(missing_ok=True)
 
     def _cap_channel_files(self, ch: dict[str, Any]) -> None:
         """Keep a channel's stored attachments under the cap; the oldest go first."""
@@ -191,7 +195,7 @@ class Bus:
         for f in live:
             if total <= MAX_CHANNEL_FILE_BYTES:
                 break
-            (FILES_DIR / f["id"]).unlink(missing_ok=True)
+            self._drop_files([{"files": [f]}])
             f["expired"] = True
             total -= f["size"]
 
@@ -206,7 +210,7 @@ class Bus:
             raise ToolError("No such file in this channel. Use the channel and the file id from the message.")
         m, f = found
         try:
-            if f.get("expired"):
+            if f.get("expired") or not FILE_ID.fullmatch(file_id):
                 raise FileNotFoundError
             text = (FILES_DIR / file_id).read_text(encoding="utf-8")
         except OSError:
@@ -244,7 +248,9 @@ class Bus:
             self._cap_channel_files(ch)
         recipients = [to] if to else [c for c in ch["clients"] if c != sender]
         for r in recipients:
-            self._event(channel, r).set()
+            waiter = self._wake.get((channel, r))  # exists once the client has waited
+            if waiter is not None:
+                waiter.set()
         self._save()
         return {
             "seq": msg["seq"],
@@ -326,14 +332,16 @@ bus = Bus()
 PUBLIC_URL = os.environ.get("AGENTBUS_PUBLIC_URL", "").rstrip("/")
 auth = None
 if PUBLIC_URL:
-    from password_oauth import PasswordOAuthProvider, make_login_endpoint
+    from password_oauth import DEFAULT_REDIRECTS, PasswordOAuthProvider, make_login_endpoint
 
     _token_file = os.environ.get("AGENTBUS_TOKEN_FILE")
+    _redirects = [u.strip() for u in os.environ.get("AGENTBUS_REDIRECTS", "").split(",") if u.strip()]
     auth = PasswordOAuthProvider(
         base_url=PUBLIC_URL,
         password_file=Path(os.environ.get("AGENTBUS_PASSWORD_FILE", "password")),
         store_file=Path(os.environ.get("AGENTBUS_OAUTH_STATE", "oauth.json")),
         static_token_file=Path(_token_file) if _token_file else None,
+        allowed_redirects=(*DEFAULT_REDIRECTS, *_redirects),
     )
 
 mcp = FastMCP("agent-bus", instructions=INSTRUCTIONS, auth=auth)
@@ -498,9 +506,18 @@ class RequestLog:
             )
         except (ValueError, AttributeError):
             pass
+        # How the caller signed in: "static" is the shared bearer token, "oauth" a
+        # token from the login page, "none" nothing at all, "open" a server without sign-in.
+        bearer = headers.get("authorization", "")
+        if auth is None:
+            how = "open"
+        elif bearer[:7].lower() != "bearer ":
+            how = "none"
+        else:
+            how = "static" if auth.is_static(bearer[7:]) else "oauth"
         print(
-            "req proto=%s %s ua=%s"
-            % (headers.get("mcp-protocol-version", "-"), info, headers.get("user-agent", "-")[:60]),
+            "req proto=%s %s auth=%s ua=%s"
+            % (headers.get("mcp-protocol-version", "-"), info, how, headers.get("user-agent", "-")[:60]),
             flush=True,
         )
         sent = False
@@ -515,7 +532,9 @@ class RequestLog:
         await self.inner(scope, replay, send)
 
 
-_mcp_app = mcp.http_app(path="/mcp", stateless_http=True, json_response=True)
+_mcp_app = mcp.http_app(
+    path="/mcp", stateless_http=True, json_response=True, max_request_body_size=MAX_BODY
+)
 app = RequestLog(_mcp_app)
 
 if __name__ == "__main__":
@@ -524,6 +543,8 @@ if __name__ == "__main__":
     uvicorn.run(
         app,
         access_log=False,
+        # A proxy keeps idle connections open; without a limit a stop waits on them.
+        timeout_graceful_shutdown=5,
         host=os.environ.get("AGENTBUS_HOST", "127.0.0.1"),
         port=int(os.environ.get("AGENTBUS_PORT", "8765")),
         proxy_headers=True,

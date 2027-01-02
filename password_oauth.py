@@ -24,17 +24,38 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from fastmcp.server.auth.auth import AccessToken as ScopedAccessToken
 from fastmcp.server.auth.auth import ClientRegistrationOptions, RevocationOptions
 from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
-from mcp.server.auth.provider import AccessToken, AuthorizationParams, RefreshToken
+from mcp.server.auth.provider import (
+    AccessToken,
+    AuthorizationParams,
+    AuthorizeError,
+    RefreshToken,
+    RegistrationError,
+)
 from mcp.shared.auth import OAuthClientInformationFull
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 PENDING_TTL = 600  # seconds a login page stays valid
 MAX_CLIENTS = 500  # registered clients kept; idle ones are dropped first
+MAX_PENDING = 1000  # login pages open at once; the oldest give way
 FAIL_WINDOW = 600  # seconds
-FAIL_LIMIT = 10  # wrong passwords allowed per window, across all callers
+FAIL_LIMIT = 10  # wrong passwords allowed per window from one address
+# Where a browser may be sent back to after sign-in. Loopback addresses are
+# always allowed: that is how clients running on the user's machine listen.
+DEFAULT_REDIRECTS = (
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+)
+
+
+def redirect_allowed(uri: str, allowed: tuple[str, ...]) -> bool:
+    parsed = urlparse(uri)
+    if parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+        return True
+    return uri in allowed
 
 
 def _read_secret(path: Path | None) -> bytes | None:
@@ -54,6 +75,7 @@ class PasswordOAuthProvider(InMemoryOAuthProvider):
         password_file: Path,
         store_file: Path,
         static_token_file: Path | None = None,
+        allowed_redirects: tuple[str, ...] = DEFAULT_REDIRECTS,
     ) -> None:
         super().__init__(
             base_url=base_url.rstrip("/"),
@@ -64,11 +86,13 @@ class PasswordOAuthProvider(InMemoryOAuthProvider):
         self._password_file = password_file
         self._store_file = store_file
         self._static_token = _read_secret(static_token_file)
+        self._allowed_redirects = tuple(allowed_redirects)
         if _read_secret(password_file) is None:
             raise RuntimeError(f"OAuth is on but the password file {password_file} is missing or empty")
         # login transaction id -> (client, authorization params, expiry)
         self._pending: dict[str, tuple[OAuthClientInformationFull, AuthorizationParams, float]] = {}
-        self._fails: deque[float] = deque()
+        # caller address -> times of its recent wrong passwords
+        self._fails: dict[str, deque[float]] = {}
         self._load()
 
     # -- persistence -------------------------------------------------------
@@ -123,6 +147,8 @@ class PasswordOAuthProvider(InMemoryOAuthProvider):
         now = time.time()
         for key in [k for k, v in self._pending.items() if v[2] < now]:
             del self._pending[key]
+        while len(self._pending) >= MAX_PENDING:
+            del self._pending[next(iter(self._pending))]
         txn = secrets.token_urlsafe(24)
         self._pending[txn] = (client, params, now + PENDING_TTL)
         return f"{self.public_url}/login?txn={txn}"
@@ -134,17 +160,26 @@ class PasswordOAuthProvider(InMemoryOAuthProvider):
             return None
         return entry[0], entry[1]
 
-    def locked(self) -> bool:
+    def locked(self, who: str) -> bool:
+        """True while this address has used up its wrong passwords for the window."""
+        fails = self._fails.get(who)
+        if not fails:
+            return False
         now = time.time()
-        while self._fails and self._fails[0] < now - FAIL_WINDOW:
-            self._fails.popleft()
-        return len(self._fails) >= FAIL_LIMIT
+        while fails and fails[0] < now - FAIL_WINDOW:
+            fails.popleft()
+        if not fails:
+            del self._fails[who]
+        return len(fails) >= FAIL_LIMIT
 
-    def check_password(self, given: str) -> bool:
+    def check_password(self, given: str, who: str) -> bool:
         expected = _read_secret(self._password_file)
         ok = expected is not None and hmac.compare_digest(given.encode(), expected)
         if not ok:
-            self._fails.append(time.time())
+            if len(self._fails) > 5000:  # forget addresses whose window has passed
+                for key in list(self._fails):
+                    self.locked(key)
+            self._fails.setdefault(who, deque()).append(time.time())
         return ok
 
     async def approve(self, txn: str) -> str | None:
@@ -153,10 +188,20 @@ class PasswordOAuthProvider(InMemoryOAuthProvider):
         if entry is None:
             return None
         del self._pending[txn]
-        return await super().authorize(*entry)
+        try:
+            return await super().authorize(*entry)
+        except AuthorizeError:  # the client's registration was dropped meanwhile
+            return None
 
     # -- storage hooks -----------------------------------------------------
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        for uri in client_info.redirect_uris or []:
+            if not redirect_allowed(str(uri), self._allowed_redirects):
+                raise RegistrationError(
+                    "invalid_redirect_uri",
+                    f"Redirect {str(uri)!r} is not allowed here. Allowed: loopback addresses and "
+                    + ", ".join(self._allowed_redirects),
+                )
         await super().register_client(client_info)
         self._trim_clients()
         self._save()
@@ -175,9 +220,27 @@ class PasswordOAuthProvider(InMemoryOAuthProvider):
         await super().revoke_token(token)
         self._save()
 
+    def is_static(self, token: str) -> bool:
+        return self._static_token is not None and hmac.compare_digest(token.encode(), self._static_token)
+
+    @staticmethod
+    def _with_subject(token: AccessToken) -> AccessToken:
+        """Name the token's owner, so background tasks follow the client and not the token.
+
+        FastMCP scopes a task to (client, subject). A token without a subject is
+        scoped to its own text instead, and a wait started with it can no longer
+        be polled once the client refreshes, an hour later at most.
+        """
+        data = token.model_dump()
+        data["subject"] = token.client_id
+        data["claims"] = {**(data.get("claims") or {}), "sub": token.client_id}
+        return ScopedAccessToken(**data)
+
     async def load_access_token(self, token: str) -> AccessToken | None:  # type: ignore[override]
-        if self._static_token is not None and hmac.compare_digest(token.encode(), self._static_token):
-            return AccessToken(token=token, client_id="static-token", scopes=[], expires_at=None)
+        if self.is_static(token):
+            return self._with_subject(
+                AccessToken(token=token, client_id="static-token", scopes=[], expires_at=None)
+            )
         found = self.access_tokens.get(token)
         if found is None:
             return None
@@ -190,7 +253,7 @@ class PasswordOAuthProvider(InMemoryOAuthProvider):
                 self._refresh_to_access_map.pop(refresh, None)
             self._save()
             return None
-        return found
+        return self._with_subject(found)
 
     async def verify_token(self, token: str) -> AccessToken | None:  # type: ignore[override]
         return await self.load_access_token(token)
@@ -263,9 +326,10 @@ def make_login_endpoint(provider: PasswordOAuthProvider):
         txn = str(form.get("txn", ""))
         if provider.pending(txn) is None:
             return _form(provider, txn)
-        if provider.locked():
+        who = request.client.host if request.client else "unknown"
+        if provider.locked(who):
             return _form(provider, txn, "Too many wrong passwords. Try again in a few minutes.", 429)
-        if not provider.check_password(str(form.get("password", ""))):
+        if not provider.check_password(str(form.get("password", "")), who):
             return _form(provider, txn, "Wrong password.", 401)
         target = await provider.approve(txn)
         if target is None:
